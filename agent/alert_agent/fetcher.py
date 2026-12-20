@@ -1,4 +1,4 @@
-"""Fetch recent tweets from P0 accounts via socialdata.tools (primary) or twitterapi.io (fallback)."""
+"""Fetch recent P0 posts from a configured TwitterAPI.io-compatible service."""
 
 import os
 import re
@@ -6,13 +6,30 @@ import time
 import hashlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 import yaml
 
-# twitterapi.io
-TWITTERAPI_KEY = os.environ.get("TWITTERAPI_IO_KEY", "")
-TWITTERAPI_BASE = "https://api.twitterapi.io"
+
+def _twitter_settings() -> tuple[str, str]:
+    """Use a dedicated read key when changing the search and timeline origin."""
+    origin = os.environ.get("X_READ_ORIGIN", "").strip()
+    key = os.environ.get("X_READ_KEY", "").strip()
+    if not (origin or key):
+        return "https://api.twitterapi.io", os.environ.get("TWITTERAPI_IO_KEY", "")
+    try:
+        url = urlsplit(origin)
+        if (key and url.scheme == "https" and url.hostname and url.username is None
+                and url.path in ("", "/") and not url.query and not url.fragment):
+            return origin.rstrip("/"), key
+    except ValueError:
+        pass
+    print("[WARN] Set X_READ_ORIGIN and X_READ_KEY together for a trusted HTTPS origin")
+    return "", ""
+
+
+TWITTERAPI_BASE, TWITTERAPI_KEY = _twitter_settings()
 
 WHITELIST_PATH = os.environ.get(
     "WHITELIST_PATH",
@@ -95,7 +112,9 @@ def _parse_time(s: str):
 
 
 def _fetch_raw_tweets(username: str) -> list:
-    """Fetch raw tweet list from twitterapi.io."""
+    """Fetch one page using the same settings as batch ingestion."""
+    if not TWITTERAPI_KEY:
+        return []
     session = requests.Session()
     session.trust_env = False
 
@@ -105,6 +124,7 @@ def _fetch_raw_tweets(username: str) -> list:
                 f"{TWITTERAPI_BASE}/twitter/user/last_tweets",
                 headers={"X-API-Key": TWITTERAPI_KEY},
                 params={"userName": username},
+                allow_redirects=False,
                 timeout=20,
             )
             if resp.status_code == 429:
@@ -182,11 +202,14 @@ def _search_batch(accounts_batch: list, since_ts: int, session, max_pages: int =
     important accounts (LeCun, World Labs) in the same batch. We follow the
     cursor until the API reports no more pages or we hit max_pages (cost guard).
     """
+    if not TWITTERAPI_KEY:
+        return []
     query_parts = " OR ".join(f"from:{a}" for a in accounts_batch)
     query = f"{query_parts} since_time:{since_ts}"
 
     all_tweets = []
     cursor = ""
+    seen_cursors = set()
     for page in range(max_pages):
         page_tweets = None
         for attempt in range(3):
@@ -196,6 +219,7 @@ def _search_batch(accounts_batch: list, since_ts: int, session, max_pages: int =
                     headers={"X-API-Key": TWITTERAPI_KEY},
                     params={"query": query, "queryType": "Latest", "cursor": cursor},
                     timeout=30,
+                    allow_redirects=False,
                 )
                 if resp.status_code == 429:
                     time.sleep(5 * (attempt + 1))
@@ -218,8 +242,9 @@ def _search_batch(accounts_batch: list, since_ts: int, session, max_pages: int =
         if page_tweets is None:
             break
         all_tweets.extend(page_tweets)
-        if not has_next or not cursor:
+        if not has_next or not cursor or cursor in seen_cursors:
             break
+        seen_cursors.add(cursor)
         time.sleep(1)  # be polite between pages
 
     if len(all_tweets) >= max_pages * 20:
@@ -236,7 +261,7 @@ def fetch_all(accounts: list, freshness_hours: int = 2, per_account_cap: int = 5
     返回已按时间倒序，所以截断保留的是每个账号最新的 N 条。
     """
     if not TWITTERAPI_KEY:
-        print("[ERROR] TWITTERAPI_IO_KEY not set")
+        print("[WARN] X reads disabled: no matching API key")
         return []
 
     session = requests.Session()
